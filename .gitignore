@@ -1,0 +1,16 @@
+# 科代表收作业助手（第90轮）
+# 运行数据（含真实学生名单，绝不入库/外发）
+data.json
+data.json.lock
+backups/
+app.log
+app.log.*
+tts_cache/
+selftest-result.txt
+# 打包产物
+dist/
+build/
+*.spec.bak
+# Python 缓存
+__pycache__/
+*.pyc

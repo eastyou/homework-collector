@@ -1,0 +1,11 @@
+# 科代表收作业助手 依赖（第90轮分组整理）
+# 主程序本身只用 Python 3.10+ 标准库（Tkinter），以下全是可选运行时依赖：
+# 不装也能跑（勾选/统计/警示/CSV 导出全可用），装了多三项能力。
+#
+# --- 可选运行时依赖 ---
+edge-tts>=6.1.0   # 云端 TTS 合成（微软 Edge 云端语音，无需 Key）。不装/断网自动降级 Windows SAPI 离线播报
+openpyxl>=3.1.0   # 导出 Excel xlsx（带格式）。不装则提示并回退 CSV
+Pillow>=10.0      # 未交名单图片 PNG（发群）。不装则降级复制文本名单（此前 README 提了但本文件漏列）
+#
+# --- 仅打包机需要（教室电脑跑 exe 不需要）---
+# PyInstaller>=6.0  # build_windows.bat 会自动安装，见 requirements-build.txt
