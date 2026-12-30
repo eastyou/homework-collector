@@ -41,7 +41,7 @@ class R82SelfTest(unittest.TestCase):
         for args, needle in [(["--self-test"], "全部通过"),
                              (["--version"], core.__version__)]:
             r = subprocess.run([sys.executable, "app.py", *args], cwd=ROOT,
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, encoding="utf-8", timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn(needle, r.stdout)
         # 自检报告文件落在程序目录（windowed exe 无控制台时靠它看结果）
