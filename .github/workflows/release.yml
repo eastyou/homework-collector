@@ -1,0 +1,47 @@
+name: Build Windows exe and release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Build exe with PyInstaller
+        run: pyinstaller --noconfirm homework_collector.spec
+      - name: Self-test exe
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { throw "exe not found in dist" }
+          Copy-Item $exe.FullName "dist/HomeworkCollector.exe"
+          $proc = Start-Process -FilePath "dist/HomeworkCollector.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "self-test failed: $($proc.ExitCode)" }
+          Get-ChildItem dist
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.1.0
+          name: v1.1.0 科代表收作业助手
+          body: |
+            科代表收作业助手 v1.1.0（100 轮优化版）：勾名单、统计未交、全屏红光警示催交、语音播报、导出记录。
+            下载 HomeworkCollector.exe 双击运行，免装 Python。未签名 exe 首次运行可能被 SmartScreen 拦截，点「更多信息 → 仍要运行」。
+            名单数据存 exe 同目录 data.json，不上传。GUI/播报未在真实教室 Windows 电脑验证，请先试一轮。
+          files: dist/HomeworkCollector.exe
