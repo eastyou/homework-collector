@@ -242,7 +242,7 @@ class TestR37InstanceLock(unittest.TestCase):
             self.assertTrue(os.path.exists(core.lock_path_for(path)))
             self.assertTrue(core.release_instance_lock(path, pid=111))
             self.assertFalse(os.path.exists(core.lock_path_for(path)))
-            with open(core.lock_path_for(path), "w") as f:
+            with open(core.lock_path_for(path), "w", encoding="utf-8") as f:
                 f.write("坏锁")
             self.assertTrue(core.acquire_instance_lock(path, pid=333, now=2000)["acquired"])
             self.assertFalse(core.heartbeat_instance_lock(path, pid=999, now=2010))

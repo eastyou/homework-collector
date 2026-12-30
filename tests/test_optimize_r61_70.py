@@ -113,7 +113,7 @@ class TestR63LoadAll(unittest.TestCase):
             loaded = core.load_all_state(p)
             self.assertEqual(len(loaded["students"]), 50)  # 示例名单
             self.assertTrue(loaded["file_ok"])
-            open(p, "w").write("{坏了")
+            open(p, "w", encoding="utf-8").write("{坏了")
             loaded = core.load_all_state(p)
             self.assertFalse(loaded["file_ok"])
             self.assertIn("损坏", loaded["warning"])
@@ -124,7 +124,7 @@ class TestR64SelfCheckNoReread(unittest.TestCase):
     def test_known_state_skips_parse(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "data.json")
-            open(p, "w").write("{这不是合法JSON")  # 若重读解析必然判损坏
+            open(p, "w", encoding="utf-8").write("{这不是合法JSON")  # 若重读解析必然判损坏
             report = core.startup_self_check(p, known_state_ok=True)
             check = [c for c in report["checks"] if c["name"] == "数据文件"][0]
             self.assertTrue(check["ok"])  # 信启动读档结果，不重读

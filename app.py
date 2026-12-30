@@ -1250,6 +1250,12 @@ def main(argv=None) -> int:
 
 def _emit(text: str) -> None:
     try:
+        # Windows 控制台默认 cp1252 时 print 中文会 UnicodeEncodeError，
+        # 先把 stdout 切到 utf-8（windowed exe 无 stdout 时 reconfigure 可能抛错，忽略）
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError, AttributeError):
+            pass
         print(text)
     except (OSError, ValueError, AttributeError):
         pass  # windowed exe 无 stdout 时静默，靠退出码+报告文件
