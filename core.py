@@ -684,7 +684,7 @@ _HEADER_ALIASES = {
     "组长": "is_leader", "是否组长": "is_leader", "职务": "is_leader", "角色": "is_leader",
     "身份": "is_leader", "is_leader": "is_leader", "leader": "is_leader",
 }
-_TRUE_WORDS = {"1", "true", "yes", "y", "是", "组长", "★", "*", "√", "✓", "对"}
+_TRUE_WORDS = {"1", "true", "yes", "y", "是", "组长", "副组长", "★", "☆", "*", "√", "✓", "对"}
 _LEADER_WORDS = _TRUE_WORDS | {"组员", "成员", "否", "0", "false", "no", "n", ""}
 
 
@@ -697,7 +697,32 @@ def normalize_group(raw) -> str:
     m = re.fullmatch(r"(?:第)?(\d+)(?:组)?", group)
     if m:
         return f"第{int(m.group(1))}组"
+    # 200K第2轮：中文数字组别「第三组/三组/第十二组」统一成阿拉伯数字，
+    # 否则与整组操作/按组统计对不齐（老师手写名单常见）
+    m = re.fullmatch(r"(?:第)?([一二三四五六七八九十]{1,3})组", group)
+    if m:
+        n = _cn_number(m.group(1))
+        if n:
+            return f"第{n}组"
     return group
+
+
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_number(text: str) -> int:
+    """中文数字→整数（200K第2轮）：支持 一~九十九，解析不了返回 0。"""
+    if not text:
+        return 0
+    if "十" not in text:
+        return _CN_DIGITS.get(text, 0)
+    tens, _, ones = text.partition("十")
+    t = _CN_DIGITS.get(tens, 1) if tens else 1
+    o = _CN_DIGITS.get(ones, 0) if ones else 0
+    if (tens and tens not in _CN_DIGITS) or (ones and ones not in _CN_DIGITS):
+        return 0
+    return t * 10 + o
 
 
 def _infer_row(row: list[str]) -> Optional[tuple[str, str, str, str]]:
@@ -713,12 +738,16 @@ def _infer_row(row: list[str]) -> Optional[tuple[str, str, str, str]]:
     for cell in cells:
         if not cell:
             continue
-        if cell.lower() in _LEADER_WORDS and cell and (cell in ("组长", "组员", "成员", "★", "√", "✓")
+        if re.fullmatch(r"\d{1,3}\s*[.、)）]|\([0-9]{1,3}\)|（\d{1,3}）|[①-⑳]", cell):
+            continue  # 200K第2轮：序号列「1.」「2、」「④」不是学号，跳过
+        if cell.lower() in _LEADER_WORDS and cell and (cell in ("组长", "副组长", "组员", "成员", "★", "☆", "√", "✓")
                                                       or leader_raw == "" and len(cells) >= 3
                                                       and cell.lower() in ("是", "否")):
             leader_raw = cell
-        elif re.fullmatch(r"第\d+组|\d+组", cell):
+        elif re.fullmatch(r"第\d+组|\d+组|第[一二三四五六七八九十]{1,3}组|[一二三四五六七八九十]{1,3}组", cell):
             group = cell
+        elif re.fullmatch(r"1\d{10}", cell):
+            continue  # 200K第2轮：11位手机号列不是学号，忽略（家长电话常见于名单表）
         elif re.fullmatch(r"\d+(\.0+)?", cell.translate({0xFF10 + i: str(i) for i in range(10)})):
             if not sid:
                 sid = cell
@@ -847,6 +876,13 @@ def parse_roster_text(text: str) -> tuple[list[Student], list[str]]:
         return [], ["文件内容为空，没有可导入的名单"]
 
     rows = _roster_rows(lines)  # 第87轮拆出
+
+    # 200K第2轮：首行是标题（如「一班名单」「学生名单」）且后面还有数据行时跳过，
+    # 否则标题会被当成一个学生导入
+    if len(rows) >= 2 and len(rows[0]) == 1 and _re.fullmatch(
+            r".{0,12}(名单|花名册|学生表)", rows[0][0].strip()):
+        warnings.append(f"已跳过标题行「{rows[0][0].strip()}」")
+        rows = rows[1:]
 
     col_map: Optional[dict[str, int]] = None
     first = rows[0]
