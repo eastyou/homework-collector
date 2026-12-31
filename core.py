@@ -1086,18 +1086,43 @@ def export_rows(students: Iterable[Student], session: Session,
     return rows
 
 
+# 200K第3轮：Excel/WPS 与 XML 不接受的控制字符（保留 \t\n\r）+ 孤立代理项。
+# 历史记录/手改存档可带入这类字符，此前 xlsx 直接抛 IllegalCharacterError、
+# CSV 写盘 UnicodeEncodeError，整份导出失败。
+_ILLEGAL_CELL_RE = re.compile(
+    "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
+# 公式触发符前可被表格软件忽略的前导字符（空格/制表/垂直制表/换页/BOM/
+# 零宽/不换行空格/全角空格），此前 \x0b=cmd、\ufeff=cmd 可绕过防护
+_FORMULA_LEAD = " \t\r\n\x0b\x0c\ufeff\u200b\u200c\u200d\u00a0\u3000"
+
+
 def spreadsheet_safe_cell(value) -> str:
     """公式注入防护（第52轮）：单元格以 = + - @ | % 开头（可带前导空格/制表符）时，
     Excel/WPS 会当公式执行（姓名、作业名都可能被填成这样）。按 OWASP 建议前置
-    单引号强制按文本显示；普通文本与负数样式的学号等一律同样处理，宁可多一个引号。"""
+    单引号强制按文本显示；普通文本与负数样式的学号等一律同样处理，宁可多一个引号。
+    200K第3轮：先剥非法控制字符/孤立代理项（防 xlsx/CSV 整份导出崩溃），
+    前导忽略字符集扩到垂直制表/BOM/零宽/不换行空格，堵绕过。"""
     text = "" if value is None else str(value)
+    if _ILLEGAL_CELL_RE.search(text):
+        text = _ILLEGAL_CELL_RE.sub("", text)
     # 第70轮快速路径：绝大多数单元格首字正常，免 lstrip 全串扫描
-    if not text or text[0] not in " \t\r\n=+-@|%":
+    if not text or text[0] not in _FORMULA_LEAD + "=+-@|%":
         return text
-    stripped = text.lstrip(" \t\r\n")
+    stripped = text.lstrip(_FORMULA_LEAD)
     if stripped[:1] in ("=", "+", "-", "@", "|", "%"):
         return "'" + text
     return text
+
+
+def sanitize_sheet_title(value, fallback: str = "收作业记录") -> str:
+    """xlsx 工作表名清洗（200K第3轮）：Excel 禁止 \\ / ? * [ ] : 且不许以
+    单引号开头/结尾、长度 ≤31。此前组名「[红队]」按组导出 xlsx 直接
+    ValueError 崩溃（文件名清洗不处理方括号）。非法字符换成空格并合并。"""
+    text = _ILLEGAL_CELL_RE.sub("", str(value or ""))
+    text = re.sub(r"[\\/?*\[\]:]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" '")
+    text = text[:31].rstrip(" '")
+    return text or fallback
 
 
 def rows_to_csv_text(rows: list[list[str]], headers: Optional[list] = None) -> str:
@@ -1161,9 +1186,10 @@ def write_rows_xlsx(path: str, headers: list, rows: list,
 
     wb = Workbook()
     ws = wb.active
-    ws.title = sanitize_filename_part(sheet_title, 31) or "收作业记录"
+    ws.title = sanitize_sheet_title(sheet_title)  # 200K第3轮：方括号组名不再崩
     ws.sheet_properties.tabColor = "0A7D2C"
-    ws.append([spreadsheet_safe_cell(h) for h in headers])
+    # 200K第3轮：xlsx 单格上限 32767 字符，超长截断防 Excel 判文件损坏（CSV 不截）
+    ws.append([spreadsheet_safe_cell(h)[:32767] for h in headers])
     header_fill = PatternFill(start_color="305496", end_color="305496", fill_type="solid")
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
@@ -1173,7 +1199,7 @@ def write_rows_xlsx(path: str, headers: list, rows: list,
     fills = {color: PatternFill(start_color=color, end_color=color, fill_type="solid")
              for color in set(_STATUS_FILLS.values())}  # 第70轮：填充对象复用，不逐行新建
     for row in rows:
-        ws.append([spreadsheet_safe_cell(c) for c in row])  # 第52轮：防公式注入
+        ws.append([spreadsheet_safe_cell(c)[:32767] for c in row])  # 第52轮防公式注入
         status = row[status_column] if row and -len(row) <= status_column < len(row) else ""
         fill_color = _STATUS_FILLS.get(str(status))
         if fill_color:
@@ -1245,8 +1271,16 @@ def write_history_xlsx(path: str, history: list, only_pending: bool = False,
 
 def history_export_filename(history: list, only_pending: bool = False, ext: str = "csv") -> str:
     """历史导出文件名：带场次日期范围，如 2026-12-22至2026-12-29_历史收作业记录.csv。"""
-    dates = sorted(str(r.get("date")) for r in (history or [])
-                   if isinstance(r, dict) and r.get("date"))
+    # 200K第3轮：只认合法 ISO 日期——手改存档的「2026/12/31」「../../etc」
+    # 此前原样进文件名，斜杠会变成子目录甚至路径穿越
+    dates = []
+    for r in history or []:
+        if isinstance(r, dict) and r.get("date"):
+            try:
+                dates.append(date.fromisoformat(str(r["date"])).isoformat())
+            except ValueError:
+                continue
+    dates.sort()
     span = f"{dates[0]}至{dates[-1]}_" if dates else ""
     suffix = "_历史未交名单" if only_pending else "_历史收作业记录"
     safe_ext = "".join(c for c in str(ext or "csv").lower() if c.isalnum()) or "csv"
@@ -1302,7 +1336,9 @@ def verify_export_rows(rows: list, students: Iterable[Student], session: Session
     """导出对账（第57轮）：导出行与当前统计逐项核对——行数、各状态人数、
     学号集合、场次字段。返回 {ok, issues, expected_rows, actual_rows, status_counts}。"""
     students = list(students)
-    expected = export_rows(students, session, only_pending=only_pending)
+    # 200K第3轮：导出会剥非法控制字符，对账预期同口径清洗，免误报不一致
+    expected = [[_ILLEGAL_CELL_RE.sub("", c) for c in row]
+                for row in export_rows(students, session, only_pending=only_pending)]
     issues = []
     if len(rows) != len(expected):
         issues.append(f"行数不一致：导出{len(rows)}行，应为{len(expected)}行")
@@ -1330,7 +1366,8 @@ def verify_export_rows(rows: list, students: Iterable[Student], session: Session
         if len(r) != 7:
             issues.append("存在列数不是7的行")
             break
-        if list(r[:3]) != [session.date, session.subject, session.homework]:
+        if list(r[:3]) != [_ILLEGAL_CELL_RE.sub("", c) for c in
+                           (session.date, session.subject, session.homework)]:
             issues.append("存在场次字段（日期/科目/作业）不一致的行")
             break
     return {"ok": not issues, "issues": issues, "expected_rows": len(expected),
@@ -1362,7 +1399,10 @@ def verify_csv_export(path: str, students: Iterable[Student], session: Session,
     else:
         parsed = parsed[1:]
     def unsafecell(c) -> str:
-        return c[1:] if c.startswith("'") and c[1:2] in ("=", "+", "-", "@", "|", "%") else c
+        # 200K第3轮：与 spreadsheet_safe_cell 同口径，跳过前导忽略字符再判触发符
+        if c.startswith("'") and c[1:].lstrip(_FORMULA_LEAD)[:1] in ("=", "+", "-", "@", "|", "%"):
+            return c[1:]
+        return c
     rows = [[unsafecell(c) for c in r] for r in parsed if r]
     result = verify_export_rows(rows, students, session, only_pending)
     result["issues"] = issues + result["issues"]
