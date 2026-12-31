@@ -365,16 +365,44 @@ def sort_students(students: Iterable[Student], mode: str = "id") -> list[Student
     return sorted(items, key=key)
 
 
-_SEARCH_STATUS_WORDS = {"未交": STATUS_PENDING, "已交": STATUS_SUBMITTED,
-                        "迟交": STATUS_LATE,
-                        "请假": STATUS_EXCUSED, "免交": STATUS_EXCUSED}
+_SEARCH_STATUS_WORDS = {"未交": STATUS_PENDING, "没交": STATUS_PENDING,
+                        "未交作业": STATUS_PENDING,
+                        "已交": STATUS_SUBMITTED, "交了": STATUS_SUBMITTED,
+                        "交齐": STATUS_SUBMITTED,
+                        "迟交": STATUS_LATE, "晚交": STATUS_LATE,
+                        "请假": STATUS_EXCUSED, "免交": STATUS_EXCUSED,
+                        "假": STATUS_EXCUSED}
+_CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_GROUP_SHORTHAND_RE = re.compile(r"^(?:第)?(\d+|[一二两三四五六七八九十])组$")
 
 
 def _matches_token(s: Student, token: str) -> bool:
+    """单搜索词匹配（200K第1轮增强）：状态口语别名（没交/交了/晚交）、
+    组别简写（3组/三组/第3组等价）、否定（!未交 / -组长 / 非组长）、
+    或（未交|迟交 任一满足）。普通词仍为姓名/学号/组别子串。"""
+    token = (token or "").strip()
+    if not token:
+        return True
+    if "|" in token:  # 或：任一分支满足
+        return any(_matches_token(s, part) for part in token.split("|") if part)
+    if token[0] in "!-－" or token.startswith("非"):
+        inner = token[1:] if token[0] in "!-－" else token[2:] if token.startswith("非是") else token[1:]
+        return not _matches_token(s, inner) if inner else True
     if token in _SEARCH_STATUS_WORDS:
         return s.status == _SEARCH_STATUS_WORDS[token]
-    if token == "组长":
+    if token in ("组长", "小组长"):
         return s.is_leader
+    m = _GROUP_SHORTHAND_RE.match(token)
+    if m:
+        num = m.group(1)
+        n = int(num) if num.isdigit() else _CN_DIGITS.get(num, -1)
+        gm = _GROUP_SHORTHAND_RE.match((s.group or "").strip())
+        if gm:
+            gnum = gm.group(1)
+            gn = int(gnum) if gnum.isdigit() else _CN_DIGITS.get(gnum, -2)
+            return gn == n
+        return token in (s.group or "")
     return token in s.name or token in s.student_id or token in s.group
 
 
@@ -382,8 +410,9 @@ def filter_students(students: Iterable[Student], keyword: str = "",
                     only_pending: bool = False) -> list[Student]:
     """搜索过滤（第4轮升级）：多关键词空格分隔、全部满足才显示（AND）。
 
-    每词可为姓名/学号/组别子串，或状态词 未交/已交/请假/免交，或「组长」。
-    例：「未交 第1组」「组长」「03 未交」。单关键词行为与旧版一致。
+    每词可为姓名/学号/组别子串，或状态词（未交/没交/已交/交了/迟交/请假），
+    或「组长」，或组别简写「3组/三组」；词首 !/- /非 表示否定，| 表示或。
+    例：「未交 3组」「!已交」「未交|迟交」「03 没交」。
     """
     tokens = (keyword or "").replace("　", " ").split()
     out = []
@@ -1494,6 +1523,10 @@ def build_reminder_text(template: str, students: Iterable[Student],
     replacements = {
         "{未交人数}": str(len(pending)), "{未交名单}": names_text,
         "{已交人数}": str(st["submitted"]),
+        "{迟交人数}": str(st["late"]), "{请假人数}": str(st["excused"]),
+        "{总人数}": str(st["total"]),
+        "{完成率}": (f"{round(completion_rate(st['submitted'] + st['late'], st['due']) * 100)}%"
+                     if st["due"] else "0%"),
         "{科目}": session.subject if session else "",
         "{作业}": session.homework if session else "",
         "{日期}": session.date if session else "",
@@ -1501,7 +1534,9 @@ def build_reminder_text(template: str, students: Iterable[Student],
     if any(k in text for k in replacements):
         for k, v in replacements.items():
             text = text.replace(k, v)
-        return text
+        # 200K第1轮：未知占位符剥离，播报不念出「{未知}」花括号
+        text = re.sub(r"\{[^{}]{1,20}\}", "", text)
+        return re.sub(r"\s{2,}", " ", text).strip()
     if text == DEFAULT_TTS_TEXT:
         if pending:
             return f"{DEFAULT_TTS_TEXT}。还有{len(pending)}人未交：{names_text}，请尽快上交。"
@@ -1541,7 +1576,10 @@ def pending_clipboard_text(students: Iterable[Student], session: Session,
     """未交名单剪贴板文案（第56轮三版式，发微信/QQ群）：
     group=按组版（默认，旧行为不变）；compact=简洁版（一行名单+催交句，适合群公告）；
     numbered=编号版（逐人编号+组别，适合老师逐个核对）。未知 style 回退按组版。"""
-    pending = pending_students(students)
+    # 200K第1轮：发群名单按组别自然序+学号稳定排序，不随勾选顺序漂移
+    pending = sorted(pending_students(students),
+                     key=lambda x: (_natural_key(x.group or UNGROUPED),
+                                    _natural_key(x.student_id)))
     head = f"{session.date} {session.subject}《{session.homework}》未交名单（{len(pending)}人）："
     if not pending:
         return head + "\n全部交齐 🎉"
@@ -1597,13 +1635,17 @@ def sanitize_filename_part(value, max_length: int = 40) -> str:
     Windows 保留名（CON/PRN/COM1…）加下划线后缀。清洗后为空回退「未命名」。"""
     import re
     text = str(value or "")
-    text = "".join("_" if c in '\\/:*?"<>|' or ord(c) < 32 else c for c in text)
+    text = "".join("_" if c in '\\/:*?"<>|' or ord(c) < 32
+                   or ord(c) in (0x200B, 0x200C, 0x200D, 0xFEFF) else c
+                   for c in text)
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"_{2,}", "_", text).strip(" ._")
     text = text[:max(1, int(max_length))].rstrip(" ._")
     if not text:
         return "未命名"
-    if text.upper() in _WINDOWS_RESERVED_NAMES:
+    # 200K第1轮：COM1.txt 这类「保留名+扩展名」在 Windows 同样非法
+    stem = text.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
         text += "_"
     return text
 
