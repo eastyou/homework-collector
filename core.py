@@ -47,6 +47,23 @@ STATUS_LABELS = {STATUS_PENDING: "未交", STATUS_SUBMITTED: "已交",
 # 点击循环顺序：未交 -> 已交 -> 迟交 -> 请假/免交 -> 未交
 _CYCLE = {STATUS_PENDING: STATUS_SUBMITTED, STATUS_SUBMITTED: STATUS_LATE,
           STATUS_LATE: STATUS_EXCUSED, STATUS_EXCUSED: STATUS_PENDING}
+# 200K第4轮：老师手改 data.json 常见中文状态/打勾符号，此前一律清回未交
+_STATUS_ALIASES = {
+    "未交": STATUS_PENDING, "没交": STATUS_PENDING, "pending": STATUS_PENDING,
+    "已交": STATUS_SUBMITTED, "交了": STATUS_SUBMITTED, "√": STATUS_SUBMITTED,
+    "✓": STATUS_SUBMITTED, "✔": STATUS_SUBMITTED, "submitted": STATUS_SUBMITTED,
+    "done": STATUS_SUBMITTED,
+    "迟交": STATUS_LATE, "晚交": STATUS_LATE, "late": STATUS_LATE,
+    "请假": STATUS_EXCUSED, "免交": STATUS_EXCUSED, "请假/免交": STATUS_EXCUSED,
+    "excused": STATUS_EXCUSED,
+}
+
+
+def normalize_status(raw) -> Optional[str]:
+    """状态规范化（200K第4轮）：英文四态/中文标签/√ 都认，认不出返回 None。"""
+    if not isinstance(raw, str):
+        return None
+    return _STATUS_ALIASES.get(raw.strip().lower())
 
 FLASH_HZ_DEFAULT = 1.5
 FLASH_HZ_MIN = 0.5
@@ -165,8 +182,7 @@ class Student:
         self.name = clean_name(self.name)
         self.group = str(self.group or "").strip()
         self.is_leader = bool(self.is_leader)
-        if self.status not in STATUSES:
-            self.status = STATUS_PENDING
+        self.status = normalize_status(self.status) or STATUS_PENDING
 
     def cycle_status(self) -> str:
         self.status = _CYCLE[self.status]
@@ -186,6 +202,13 @@ class Student:
         )
 
 
+def _parse_session_date(raw) -> str:
+    """场次日期解析（200K第4轮）：ISO、带时间的 ISO、2026/12/31、2026.12.31
+    都取日期部分；此前带 T 的日期被整段丢弃改回今天，历史对不上。"""
+    text = str(raw or "").strip().replace("/", "-").replace(".", "-")
+    return date.fromisoformat(text[:10]).isoformat()
+
+
 @dataclass
 class Session:
     subject: str = "数学"
@@ -199,7 +222,7 @@ class Session:
         self.homework = str(self.homework).strip()[:60] if self.homework is not None else ""
         self.homework = self.homework or "今日作业"
         try:
-            self.date = date.fromisoformat(str(self.date)).isoformat()
+            self.date = _parse_session_date(self.date)
         except (TypeError, ValueError):
             self.date = date.today().isoformat()
 
@@ -2353,17 +2376,18 @@ def _sanitize_students(raw) -> tuple[list[dict], list[str]]:
         if not name:
             dropped += 1
             continue
-        sid = str(entry.get("student_id", "") or "").strip()
+        raw_sid = entry.get("student_id", "")
+        sid = "" if isinstance(raw_sid, bool) else normalize_student_id(raw_sid)
         if not sid or sid in used:
             sid = _next_free_id(used)
             reassigned += 1
         used.add(sid)
-        status = entry.get("status", STATUS_PENDING)
-        if status not in STATUSES:
+        status = normalize_status(entry.get("status", STATUS_PENDING))
+        if status is None:
             status = STATUS_PENDING
             fixed_status += 1
         out.append({"student_id": sid, "name": name,
-                    "group": str(entry.get("group", "") or "").strip(),
+                    "group": normalize_group(entry.get("group", ""))[:30],
                     "is_leader": _parse_bool(entry.get("is_leader", False)),
                     "status": status})
     if dropped:
@@ -2397,8 +2421,7 @@ def sanitize_state_data(data) -> tuple[dict, list[str]]:
             repairs.append(f"session.{key} 类型已修正")
     if "date" in session:
         try:
-            date.fromisoformat(str(session["date"]))
-            session["date"] = str(session["date"])
+            session["date"] = _parse_session_date(session["date"])
         except (TypeError, ValueError):
             session["date"] = date.today().isoformat()
             repairs.append("session.date 非法已改回今天")
@@ -2422,14 +2445,22 @@ def sanitize_state_data(data) -> tuple[dict, list[str]]:
             continue
         p_students, p_repairs = _sanitize_students(profile.get("students"))
         repairs += [f"班级「{name}」{x}" for x in p_repairs]
-        clean_profiles[normalize_class_name(str(name))] = {
+        class_name = normalize_class_name(str(name))
+        if class_name in clean_profiles:  # 200K第4轮：规范化后重名不再静默覆盖整班
+            n = 2
+            while f"{class_name}（{n}）" in clean_profiles:
+                n += 1
+            repairs.append(f"班级「{name}」与已有班级重名，已改存为「{class_name}（{n}）」")
+            class_name = f"{class_name}（{n}）"
+        clean_profiles[class_name] = {
             "students": p_students,
             "session": profile.get("session") if isinstance(profile.get("session"), dict) else {},
             "history": [h for h in profile.get("history", []) if isinstance(h, dict)]
                        if isinstance(profile.get("history"), list) else [],
         }
     current = data.get("current_class")
-    clean = {"version": data.get("version") if isinstance(data.get("version"), int) else 2,
+    clean = {"version": data.get("version") if isinstance(data.get("version"), int)
+             and not isinstance(data.get("version"), bool) else 2,
              "students": students, "session": session, "settings": dict(settings or {}),
              "history": history, "profiles": clean_profiles,
              "current_class": normalize_class_name(current) if isinstance(current, str) and current
@@ -2516,9 +2547,8 @@ def maybe_backup_state(path: str, keep: int = BACKUP_KEEP,
             except ValueError:
                 pass
     try:
-        with open(path, encoding="utf-8") as f:
-            if not isinstance(json.load(f), dict):
-                return None
+        if not isinstance(_read_state_json(path), dict):
+            return None
     except (OSError, ValueError):  # 第84轮收窄：读文件/JSON 解析（含 UnicodeDecodeError）
         return None
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -2759,9 +2789,9 @@ def startup_self_check(data_path: str, cache_dir: Optional[str] = None,
             valid = bool(known_state_ok)
         else:
             try:
-                with open(data_path, encoding="utf-8") as f:
-                    valid = _valid_state_text(f.read()) is not None
-            except OSError:
+                with open(data_path, "rb") as f:
+                    valid = _valid_state_text(_decode_state_bytes(f.read())) is not None
+            except (OSError, UnicodeDecodeError):
                 valid = False
         backups = list_backups(data_path)
         checks.append({"name": "数据文件", "ok": valid,
@@ -2867,6 +2897,20 @@ class DirtyTracker:
                             "仍要退出吗？")}
 
 
+def _decode_state_bytes(raw: bytes) -> str:
+    """存档解码（200K第4轮）：记事本另存的 UTF-8 BOM / GBK(ANSI) 存档此前
+    整档判损坏回示例名单；与名单导入同口径 utf-8-sig → gb18030 兜底。"""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030")
+
+
+def _read_state_json(path: str) -> object:
+    with open(path, "rb") as f:
+        return json.loads(_decode_state_bytes(f.read()))
+
+
 def _valid_state_text(text: str) -> Optional[dict]:
     """校验存档文本是合法存档（dict 且 students 为列表），合法返回 dict。"""
     try:
@@ -2888,9 +2932,9 @@ def restore_backup(path: str, backup_path: Optional[str] = None) -> tuple[bool, 
         return False, "没有可用的备份（backups 文件夹为空）。"
     for candidate in candidates:
         try:
-            with open(candidate, encoding="utf-8") as f:
-                text = f.read()
-        except OSError:
+            with open(candidate, "rb") as f:
+                text = _decode_state_bytes(f.read())
+        except (OSError, UnicodeDecodeError):
             continue
         if _valid_state_text(text) is None:
             continue
@@ -2915,8 +2959,7 @@ def load_all_state(path: str) -> dict:
     if not os.path.exists(path):
         return base
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_state_json(path)
         if not isinstance(data, dict):
             raise ValueError("存档顶层不是对象")
         data, repairs = sanitize_state_data(data)  # 第34轮：逐项自愈并报告
@@ -2933,8 +2976,7 @@ def load_all_state(path: str) -> dict:
         ok, msg = restore_backup(path)
         if ok:
             try:
-                with open(path, encoding="utf-8") as f:
-                    data = json.load(f)
+                data = _read_state_json(path)
                 data, _ = sanitize_state_data(data if isinstance(data, dict) else {})
                 students = [Student.from_dict(d) for d in data.get("students", [])] \
                     or sample_students()
@@ -2962,8 +3004,7 @@ def load_state(path: str) -> tuple[list[Student], Session, Settings, Optional[st
 def load_history(path: str) -> list:
     """读历史场次（第11轮）。旧 data.json 无 history 字段/文件损坏 → 空列表，不崩。"""
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_state_json(path)
         return sanitize_state_data(data)[0].get("history", [])
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return []  # 第84轮收窄
@@ -2972,8 +3013,7 @@ def load_history(path: str) -> list:
 def load_profiles(path: str) -> tuple[dict, str]:
     """读多班级存档（第14轮）。旧 data.json 无此字段 → ({}, 默认班级)，不崩。"""
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_state_json(path)
         clean, _ = sanitize_state_data(data)
         return clean.get("profiles", {}), clean.get("current_class", DEFAULT_CLASS)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

@@ -16,6 +16,7 @@
 | 第1轮 | 2026-12-31 | 66 | 66 | 199,934 | 本地 256 测试全过（235+21新增），Actions Windows 编 exe 验证见 Release |
 | 第2轮 | 2026-12-31 | 56 | 122 | 199,878 | 本地 266 测试全过（+10新增），Actions Windows 编 exe 验证见 Release |
 | 第3轮 | 2026-12-31 | 69 | 191 | 199,809 | 本地 278 测试全过（+12新增），Actions Windows 编 exe 验证见 Release |
+| 第4轮 | 2026-12-31 | 120 | 311 | 199,689 | 本地 289 测试全过（+11新增）+自检9/9，Actions Windows 编 exe 验证见 Release |
 
 计数口径：台账中「问题×本轮触及函数」命中的条目数；场景维度未逐一真机验证。
 
@@ -38,3 +39,11 @@
 - 历史导出文件名只认合法 ISO 日期：「2026/12/31」「../../etc」不再进文件名（斜杠/路径穿越）
 - xlsx 单格超 32767 字符截断，防 Excel 判文件损坏（CSV 不截）
 - 计数口径明细：导出公式注入×spreadsheet_safe_cell 13 + 超长截断×write_rows_xlsx 16 + 路径×history_export_filename 12 + 导出对账×verify_export_rows 16 + 导出对账×verify_csv_export 12 = 69
+
+## 第4轮改动（存档健壮性，实测复现后修复）
+- 记事本另存的 UTF-8 BOM / GBK(ANSI) data.json 此前整档判损坏回示例名单；读档/备份恢复/启动自检统一 utf-8-sig→gb18030 兜底
+- 中文状态「已交/请假/√/晚交/没交」手改存档此前清回未交，现 normalize_status 识别（未知仍回未交并报告）
+- 学号 1.0/全角「０２」规范化并参与去重；组别「第三组」统一「第3组」且截断 30 字
+- 班级名规范化后重名（如「一班」与「 一班 」）此前静默覆盖整班，现改存「一班（2）」并报告
+- 场次日期带时间/斜杠格式取日期部分，不再改回今天；version 布尔值重置
+- 计数口径明细：存档损坏×load_all_state 11 + restore_backup 10 + startup_self_check 8 + sanitize_state_data 9 + maybe_backup_state 11 + load_history 12 + load_profiles 13 + 状态不一致×_sanitize_students 12 + 学号规范化×_sanitize_students 11 + 分组边界×_sanitize_students 12 + 超长截断×_sanitize_students 11 = 120
