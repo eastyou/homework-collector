@@ -1265,13 +1265,15 @@ def history_export_rows(history: list, only_pending: bool = False,
         students = [s for s in (r.get("students") or []) if isinstance(s, dict)]
         if students:
             for s in students:
-                status = s.get("status") if s.get("status") in STATUSES else STATUS_PENDING
+                # 200K第5轮：手改历史的中文状态「已交/晚交」此前全导成未交
+                status = normalize_status(s.get("status")) or STATUS_PENDING
                 if only_pending and status != STATUS_PENDING:
                     continue
                 rows.append(base + [str(s.get("student_id", "")), str(s.get("name", "")),
                                     str(s.get("group", "")), STATUS_LABELS[status]])
         else:
-            for name in r.get("pending_names") or []:
+            names = r.get("pending_names")
+            for name in names if isinstance(names, (list, tuple)) else []:
                 rows.append(base + ["", str(name), "", STATUS_LABELS[STATUS_PENDING]])
     return rows
 
@@ -1476,8 +1478,23 @@ def open_folder_command(path: str, platform: Optional[str] = None) -> list:
 def _record_stats(record: dict) -> dict:
     """历史记录统计：优先用存档 stats，缺失/损坏时从 students 明细重算。"""
     stats = record.get("stats")
-    if isinstance(stats, dict) and "total" in stats:
-        return stats
+    if isinstance(stats, dict):
+        # 200K第5轮：stats 缺键/字符串/None/负数/NaN 此前让周报 KeyError 或算错，
+        # 校验不过就从 students 明细重算（Student 会规范化中文状态）
+        import math
+        keys = ("total", "submitted", "late", "pending", "excused", "due")
+        try:
+            clean = {k: int(stats[k]) for k in keys}
+            rate = float(stats["rate_percent"])
+            if (all(not isinstance(stats[k], bool) and clean[k] >= 0 for k in keys)
+                    and math.isfinite(rate) and 0 <= rate <= 100
+                    and clean["submitted"] + clean["late"] + clean["pending"]
+                    + clean["excused"] == clean["total"]):
+                clean["rate"] = rate / 100
+                clean["rate_percent"] = round(rate, 1)
+                return clean
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
     students = []
     for item in record.get("students") or []:
         if isinstance(item, dict):
@@ -1499,12 +1516,13 @@ def _accumulate_pending(agg: dict, record: dict) -> None:
             entry = agg[sid] = {"student_id": sid, "name": s.get("name", sid),
                                 "group": s.get("group", ""), "pending": 0,
                                 "late": 0, "sessions": 0}
-        entry["name"] = s.get("name", entry["name"])
-        entry["group"] = s.get("group", entry["group"])
+        entry["name"] = str(s.get("name") or entry["name"])
+        entry["group"] = str(s.get("group") or entry["group"])
         entry["sessions"] += 1
-        if s.get("status") == STATUS_PENDING:
+        status = normalize_status(s.get("status")) or STATUS_PENDING
+        if status == STATUS_PENDING:
             entry["pending"] += 1
-        elif s.get("status") == STATUS_LATE:
+        elif status == STATUS_LATE:
             entry["late"] += 1
 
 
@@ -1522,7 +1540,10 @@ def weekly_report_data(history: list, days: int = 7,
     坏日期记录跳过；未来日期不计。"""
     from datetime import timedelta
     today = today or date.today()
-    days = max(1, int(days or 7))
+    try:
+        days = max(1, min(366, int(days))) if not isinstance(days, bool) else 7
+    except (TypeError, ValueError, OverflowError):
+        days = 7
     cutoff = today - timedelta(days=days - 1)
     sessions = []
     agg: dict[str, dict] = {}  # 第69轮：排行同遍累加，不再调 pending_counts 重扫
@@ -1822,9 +1843,20 @@ def history_summary_text(history: list, limit: int = 10) -> str:
     if not records:
         return "暂无历史场次。新建场次时，本场记录会自动存入历史。"
     lines = [f"历史场次（共 {len(records)} 场，最新在前）："]
-    for r in reversed(records[-max(1, int(limit)):]):
-        st = r.get("stats") or {}
-        pending = r.get("pending_names") or []
+    try:
+        limit = max(1, int(limit)) if not isinstance(limit, bool) else 10
+    except (TypeError, ValueError, OverflowError):
+        limit = 10
+    for r in reversed(records[-limit:]):
+        st = _record_stats(r)  # 200K第5轮：脏 stats 重算，不再显示 ?%/假交齐
+        names = r.get("pending_names")
+        if isinstance(names, (list, tuple)):
+            pending = [str(n) for n in names]
+        else:
+            pending = [str(s.get("name", "")) for s in r.get("students") or []
+                       if isinstance(s, dict)
+                       and (normalize_status(s.get("status")) or STATUS_PENDING)
+                       == STATUS_PENDING]
         lines.append(
             f"{r.get('date', '')} {r.get('subject', '')}《{r.get('homework', '')}》"
             f" 完成率 {st.get('rate_percent', '?')}% 未交 {len(pending)}人"
@@ -1844,8 +1876,9 @@ def subject_options(history: Optional[list] = None) -> list[str]:
     options = list(SUBJECT_TEMPLATES)
     freq: dict[str, int] = {}
     for r in history or []:
-        if isinstance(r, dict) and r.get("subject") and r["subject"] not in SUBJECT_TEMPLATES:
-            freq[r["subject"]] = freq.get(r["subject"], 0) + 1
+        subj = r.get("subject") if isinstance(r, dict) else None
+        if isinstance(subj, str) and subj.strip() and subj not in SUBJECT_TEMPLATES:
+            freq[subj] = freq.get(subj, 0) + 1
     options.extend(sorted(freq, key=lambda s: (-freq[s], s)))
     return options
 
@@ -1929,8 +1962,24 @@ def next_session(prev: Session, today: Optional[date] = None) -> Session:
                    date=(today or date.today()).isoformat())
 
 
+def _safe_seconds(value) -> float:
+    """倒计时秒数清洗（200K第5轮）：None/字符串/NaN 此前直接崩界面刷新，
+    ±inf/天文数字夹到 ±99:59:59，布尔按无效处理。"""
+    import math
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if math.isnan(v):
+        return 0.0
+    return max(-359999.0, min(359999.0, v))
+
+
 def format_countdown(seconds: float) -> str:
     """秒数→倒计时显示（第16轮）：05:00 / 1:05:00 / 超时 -01:30。"""
+    seconds = _safe_seconds(seconds)
     total = int(round(abs(seconds)))
     sign = "-" if seconds < 0 else ""
     h, rem = divmod(total, 3600)
@@ -1942,7 +1991,7 @@ def format_countdown(seconds: float) -> str:
 
 def countdown_state(remaining_seconds: float) -> dict:
     """倒计时阶段（第16轮）：normal>60s / warning≤60s / urgent≤10s / overdue<0。"""
-    remaining = float(remaining_seconds)
+    remaining = _safe_seconds(remaining_seconds)
     if remaining < 0:
         phase, hint = "overdue", "时间到，请组长把作业送到讲台"
     elif remaining <= 10:
@@ -1957,7 +2006,14 @@ def countdown_state(remaining_seconds: float) -> dict:
 
 def deadline_from(start_ts: float, minutes: float) -> float:
     """由开始时刻+分钟数算截止时刻，分钟数夹取 1–120 防误填（第35轮含 NaN）。"""
-    return float(start_ts) + clamp_countdown_minutes(minutes) * 60
+    import math
+    try:
+        start = float(start_ts)
+    except (TypeError, ValueError, OverflowError):
+        start = 0.0
+    if isinstance(start_ts, bool) or not math.isfinite(start):
+        start = 0.0
+    return start + clamp_countdown_minutes(minutes) * 60
 
 
 def pending_card_layout(students: Iterable[Student], session: Session,
@@ -2202,12 +2258,13 @@ def compare_with_previous(students: Iterable[Student], session: Session,
     if prev is None:
         return None
     now = compute_stats(students)
-    prev_stats = prev.get("stats") or {}
+    prev_stats = _record_stats(prev)  # 200K第5轮：脏 stats 重算
     prev_by_id = {str(s.get("student_id")): s for s in prev.get("students") or []
                   if isinstance(s, dict)}
     improved, regressed, still_pending = [], [], []
     for s in students:
-        before = (prev_by_id.get(s.student_id) or {}).get("status")
+        before = normalize_status(
+            (prev_by_id.get(s.student_id) or {}).get("status"))
         if before == STATUS_PENDING and s.status in (STATUS_SUBMITTED, STATUS_LATE):
             improved.append(s.name)
         elif before in (STATUS_SUBMITTED, STATUS_LATE) and s.status == STATUS_PENDING:
@@ -2220,7 +2277,7 @@ def compare_with_previous(students: Iterable[Student], session: Session,
         "rate_now": now["rate_percent"], "rate_prev": prev_rate,
         "rate_delta": round(now["rate_percent"] - prev_rate, 1) if prev_rate is not None else None,
         "pending_now": now["pending"],
-        "pending_prev": prev_stats.get("pending", len(prev.get("pending_names") or [])),
+        "pending_prev": prev_stats["pending"],
         "improved": improved, "regressed": regressed, "still_pending": still_pending,
     }
 
@@ -2254,6 +2311,11 @@ def pending_counts(history: list, days: Optional[int] = 7,
     """
     from datetime import timedelta
     today = today or date.today()
+    if days is not None:
+        try:
+            days = max(1, min(3660, int(days))) if not isinstance(days, bool) else 7
+        except (TypeError, ValueError, OverflowError):
+            days = 7
     cutoff = today - timedelta(days=days - 1) if days else None
     agg: dict[str, dict] = {}
     sessions = 0

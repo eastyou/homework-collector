@@ -17,6 +17,7 @@
 | 第2轮 | 2026-12-31 | 56 | 122 | 199,878 | 本地 266 测试全过（+10新增），Actions Windows 编 exe 验证见 Release |
 | 第3轮 | 2026-12-31 | 69 | 191 | 199,809 | 本地 278 测试全过（+12新增），Actions Windows 编 exe 验证见 Release |
 | 第4轮 | 2026-12-31 | 120 | 311 | 199,689 | 本地 289 测试全过（+11新增）+自检9/9，Actions Windows 编 exe 验证见 Release |
+| 第5轮 | 2026-12-31 | 132 | 443 | 199,557 | 本地 301 测试全过（+12新增）+自检9/9，Actions Windows 编 exe 验证见 Release |
 
 计数口径：台账中「问题×本轮触及函数」命中的条目数；场景维度未逐一真机验证。
 
@@ -47,3 +48,10 @@
 - 班级名规范化后重名（如「一班」与「 一班 」）此前静默覆盖整班，现改存「一班（2）」并报告
 - 场次日期带时间/斜杠格式取日期部分，不再改回今天；version 布尔值重置
 - 计数口径明细：存档损坏×load_all_state 11 + restore_backup 10 + startup_self_check 8 + sanitize_state_data 9 + maybe_backup_state 11 + load_history 12 + load_profiles 13 + 状态不一致×_sanitize_students 12 + 学号规范化×_sanitize_students 11 + 分组边界×_sanitize_students 12 + 超长截断×_sanitize_students 11 = 120
+
+## 第5轮改动（历史/周报/倒计时健壮性，实测复现后修复）
+- 倒计时 `format_countdown/countdown_state/deadline_from`：NaN/None/字符串此前崩界面刷新，±inf 溢出；现清洗夹取 ±99:59:59
+- 历史脏 stats（缺键/字符串/负数/合计不符）此前周报 KeyError、摘要显示 ?% 假交齐；现校验不过从 students 明细重算
+- 历史中文状态「没交/晚交/√」此前导出全变未交、排行不计数、对比不认；现导出/排行/对比统一 normalize_status
+- 周报/排行 days、摘要 limit、科目选项非字符串脏值防护
+- 计数口径明细：空输入×format_countdown 13 + countdown_state 12 + deadline_from 10 + weekly_report_data 14 + pending_counts 13 + history_summary_text 13 + subject_options 10 + 存档损坏×_record_stats 15 + 状态不一致×history_export_rows 14 + _accumulate_pending 9 + compare_with_previous 9 = 132
