@@ -18,6 +18,7 @@
 | 第3轮 | 2026-12-31 | 69 | 191 | 199,809 | 本地 278 测试全过（+12新增），Actions Windows 编 exe 验证见 Release |
 | 第4轮 | 2026-12-31 | 120 | 311 | 199,689 | 本地 289 测试全过（+11新增）+自检9/9，Actions Windows 编 exe 验证见 Release |
 | 第5轮 | 2026-12-31 | 132 | 443 | 199,557 | 本地 301 测试全过（+12新增）+自检9/9，Actions Windows 编 exe 验证见 Release |
+| 第6轮 | 2026-12-31 | 134 | 577 | 199,423 | 本地 315 测试全过（+14新增）+自检9/9，Actions Windows 编 exe 验证见 Release |
 
 计数口径：台账中「问题×本轮触及函数」命中的条目数；场景维度未逐一真机验证。
 
@@ -55,3 +56,11 @@
 - 历史中文状态「没交/晚交/√」此前导出全变未交、排行不计数、对比不认；现导出/排行/对比统一 normalize_status
 - 周报/排行 days、摘要 limit、科目选项非字符串脏值防护
 - 计数口径明细：空输入×format_countdown 13 + countdown_state 12 + deadline_from 10 + weekly_report_data 14 + pending_counts 13 + history_summary_text 13 + subject_options 10 + 存档损坏×_record_stats 15 + 状态不一致×history_export_rows 14 + _accumulate_pending 9 + compare_with_previous 9 = 132
+
+## 第6轮改动（播报读法/状态入口/导入重复，实测复现后修复）
+- 播报小数/百分比/区间：`2.5分钟`此前念成「2.五分钟」，现二点五分钟；85.5%→百分之八十五点五；第3-5组→第三至五组；年份/学号不动
+- 播报清洗：布尔/NaN/inf 不再念 True/nan/inf，URL 与 emoji 不逐字合成；sanitize/split 的 max_chars 脏值（None/NaN/字符串/布尔）不再崩
+- 中文数字脏值：number_to_chinese(True/None/NaN/3.9) 此前念「一/None/nan/三」，现回空串兜底；12.0/"12" 仍读十二
+- 状态入口统一：set_all_status/set_group_status/RollCall.mark 认中文「已交/没交/√」（与存档/历史口径一致），点名仍拒未交
+- 导入预览：新名单内部学号重复此前不报（导入后点名串人），现 duplicate_ids 明示；suggest_group_plan/import_preview_text 脏参数不再崩
+- 计数口径明细：播报占位符×spoken_number_text 14 + sanitize_tts_text 15 + 空输入×split_tts_segments 14 + number_to_chinese 10 + 状态不一致×set_all_status 18 + set_group_status 13 + RollCall 12 + 分组边界×suggest_group_plan 11 + 导入冲突×import_preview 13 + 空输入×import_preview_text 14 = 134

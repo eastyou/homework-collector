@@ -34,7 +34,23 @@ def sanitize_tts_text(text, max_chars: int = TTS_TEXT_MAX) -> str:
     """播报文案清洗（第50轮）：去控制字符/零宽字符、未替换占位符兜底删除
     （此前模板写错 {未交人數} 会把花括号原样念出来）、去 Markdown 符号、
     折叠空白、超长在句读处截断。清洗后为空回默认文案。"""
-    text = str(text or "")
+    # 200K第6轮：布尔/NaN/inf 此前念出 True/nan/inf；max_chars 脏值此前崩
+    if isinstance(max_chars, bool):
+        max_chars = TTS_TEXT_MAX
+    try:
+        max_chars = int(max_chars)
+    except (TypeError, ValueError, OverflowError):
+        max_chars = TTS_TEXT_MAX
+    max_chars = max(10, min(2000, max_chars))
+    if isinstance(text, bool) or text is None:
+        text = ""
+    elif isinstance(text, float) and (text != text or text in (float("inf"), float("-inf"))):
+        text = ""
+    else:
+        text = str(text)
+    # 链接与表情符号不念：此前整串 URL/emoji 会被逐字合成
+    text = re.sub(r"https?://\S+|www\.\S+", "", text)
+    text = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text)
     text = "".join(c for c in text if ord(c) >= 32 and ord(c) != 127)
     text = re.sub(r"[\u200b-\u200d\ufeff]", "", text)
     text = re.sub(r"\{[^{}]{0,20}\}", "", text)  # 未替换占位符不念出来
@@ -79,7 +95,13 @@ def split_tts_segments(text: str, max_chars: int = 50) -> list[str]:
     还长则硬切。分段合成的好处：第一段先出声、单段失败不拖垮整段、
     缓存粒度细（名单变了只重合成名单段）。"""
     text = sanitize_tts_text(text, max_chars=2000)
-    max_chars = max(10, int(max_chars))
+    if isinstance(max_chars, bool):
+        max_chars = 50
+    try:
+        max_chars = int(max_chars)
+    except (TypeError, ValueError, OverflowError):
+        max_chars = 50
+    max_chars = max(10, min(500, max_chars))
     pieces = [p for p in re.split(r"(?<=[。！？；])", text) if p.strip()]
     segments: list[str] = []
     for piece in pieces:
@@ -100,6 +122,19 @@ def spoken_number_text(text: str) -> str:
     N页/N课/N分钟，避免把年份学号念错；12人→十二人、第3组→第三组。
     显示文案不动（状态栏仍显示数字），只在送合成前转换。"""
     text = str(text or "")
+    # 200K第6轮：小数/百分比/区间先转，否则 2.5分钟会念成「2.五分钟」
+    def _dec(whole: str, frac: str) -> str:
+        return (number_to_chinese(int(whole)) + "点"
+                + "".join(number_to_chinese(int(c)) for c in frac))
+    text = re.sub(r"(\d+)\.(\d+)(%|％)",
+                  lambda m: "百分之" + _dec(m.group(1), m.group(2)), text)
+    text = re.sub(r"(\d+)\.(\d+)(分钟|秒|分)",
+                  lambda m: _dec(m.group(1), m.group(2)) + m.group(3), text)
+    text = re.sub(r"(\d+)(%|％)",
+                  lambda m: "百分之" + number_to_chinese(int(m.group(1))), text)
+    text = re.sub(r"第(\d+)\s*[-~～]\s*(\d+)",
+                  lambda m: "第" + number_to_chinese(int(m.group(1)))
+                  + "至" + number_to_chinese(int(m.group(2))), text)
     text = re.sub(r"第(\d+)", lambda m: "第" + number_to_chinese(int(m.group(1))), text)
     text = re.sub(r"(\d+)(人|组|页|课|名|次|分钟|秒)",
                   lambda m: number_to_chinese(int(m.group(1))) + m.group(2), text)

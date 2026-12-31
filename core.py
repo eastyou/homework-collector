@@ -605,8 +605,10 @@ def help_text() -> str:
 
 
 def set_all_status(students: Iterable[Student], status: str) -> int:
-    if status not in STATUSES:
-        raise ValueError(f"未知状态: {status}")
+    # 200K第6轮：中文状态「已交/√」与存档/历史口径统一，此前此处抛错
+    raw_status, status = status, normalize_status(status)
+    if status is None:
+        raise ValueError(f"未知状态: {raw_status}")
     n = 0
     for s in students:
         s.status = status
@@ -634,8 +636,9 @@ def set_group_status(students: Iterable[Student], group: str, status: str) -> in
 
     请假/免交与迟交者不被整组操作覆盖（已判定状态不被整组抹掉）；返回实际改变人数。
     """
-    if status not in STATUSES:
-        raise ValueError(f"未知状态: {status}")
+    raw_status, status = status, normalize_status(status)
+    if status is None:
+        raise ValueError(f"未知状态: {raw_status}")
     changed = 0
     for s in students:
         if (s.group or UNGROUPED) != group:
@@ -1005,7 +1008,14 @@ def read_roster_file(path: str) -> tuple[list[Student], list[str]]:
 def suggest_group_plan(students: Iterable[Student], group_size: int = 7) -> dict:
     """自动分组建议（第27轮）：名单没组别时，按每组约 group_size 人给出分组方案预览。"""
     students = list(students)
-    group_size = max(2, min(20, int(group_size or 7)))
+    # 200K第6轮：group_size 为 NaN/字符串/布尔时此前崩溃，回默认 7
+    if isinstance(group_size, bool):
+        group_size = 7
+    try:
+        group_size = int(group_size)
+    except (TypeError, ValueError, OverflowError):
+        group_size = 7
+    group_size = max(2, min(20, group_size))
     ungrouped = [s for s in students if not s.group]
     import math, re
     existing = [int(m.group(1)) for g in list_groups(students)
@@ -1060,12 +1070,19 @@ def import_preview(current: Iterable[Student], incoming: Iterable[Student],
         if old_name and old_name.student_id != s.student_id:
             name_conflicts.append(f"「{s.name}」：现学号{old_name.student_id}→新学号{s.student_id}")
     cur_names, inc_names = {s.name for s in current}, {s.name for s in incoming}
+    # 200K第6轮：新名单内部学号重复此前不报，导入后点名/去重会串人
+    seen_ids, duplicate_ids = set(), []
+    for s in incoming:
+        if s.student_id in seen_ids and s.student_id not in duplicate_ids:
+            duplicate_ids.append(s.student_id)
+        seen_ids.add(s.student_id)
     return {
         "current_count": len(current), "incoming_count": len(incoming),
         "groups": list_groups(incoming),
         "leaders": sum(1 for s in incoming if s.is_leader),
         "ungrouped": sum(1 for s in incoming if not s.group),
         "id_conflicts": id_conflicts, "name_conflicts": name_conflicts,
+        "duplicate_ids": duplicate_ids,
         "new_names": sorted(inc_names - cur_names),
         "removed_names": sorted(cur_names - inc_names),
         "warnings": list(warnings or []),
@@ -1075,6 +1092,14 @@ def import_preview(current: Iterable[Student], incoming: Iterable[Student],
 def import_preview_text(current: Iterable[Student], incoming: Iterable[Student],
                         warnings: Optional[list] = None, max_items: int = 5) -> str:
     """导入确认文案（第28轮）：替换前把人数变化、冲突、增减姓名说清，防导错班名单。"""
+    # 200K第6轮：max_items 脏值（None/NaN/字符串）此前崩，夹取 1..50
+    if isinstance(max_items, bool):
+        max_items = 5
+    try:
+        max_items = int(max_items)
+    except (TypeError, ValueError, OverflowError):
+        max_items = 5
+    max_items = max(1, min(50, max_items))
     pv = import_preview(current, incoming, warnings)
     lines = [f"解析到 {pv['incoming_count']} 人（当前名单 {pv['current_count']} 人），"
              f"{len(pv['groups'])} 个组、组长 {pv['leaders']} 人"
@@ -1085,6 +1110,7 @@ def import_preview_text(current: Iterable[Student], incoming: Iterable[Student],
             shown = "；".join(items[:max_items])
             more = f" 等共{len(items)}项" if len(items) > max_items else ""
             lines.append(f"{label}：{shown}{more}")
+    brief("⚠ 新名单学号重复", pv.get("duplicate_ids", []))
     brief("⚠ 学号冲突", pv["id_conflicts"])
     brief("⚠ 姓名学号不一致", pv["name_conflicts"])
     brief("新增姓名", pv["new_names"])
@@ -2210,8 +2236,9 @@ class RollCall:
 
     def mark(self, students: Iterable[Student], status: str) -> Optional[Student]:
         """给当前点名者标状态并前进。status 须为已交/迟交/请假，非法抛 ValueError。"""
+        raw_status, status = status, normalize_status(status)
         if status not in (STATUS_SUBMITTED, STATUS_LATE, STATUS_EXCUSED):
-            raise ValueError(f"点名标记状态非法: {status}")
+            raise ValueError(f"点名标记状态非法: {raw_status}")
         students = list(students)
         cur = self.current(students)
         if cur is None:
@@ -3265,10 +3292,18 @@ def alert_view_state(students: Iterable[Student], flash_on: bool = True,
 def number_to_chinese(n: int) -> str:
     """整数转中文读法（第46轮）：0..9999，播报人数/组号用。
     12→十二、20→二十、101→一百零一、110→一百一十。超范围原样数字。"""
+    # 200K第6轮：布尔/None/NaN/非整数浮点此前念出 True/None/nan 或截断，
+    # 脏值回空串由播报层兜底；12.0/"12" 仍正常读
+    if isinstance(n, bool) or n is None:
+        return ""
+    if isinstance(n, float):
+        if n != n or n in (float("inf"), float("-inf")) or not n.is_integer():
+            return ""
+        n = int(n)
     try:
         n = int(n)
-    except (TypeError, ValueError):
-        return str(n)
+    except (TypeError, ValueError, OverflowError):
+        return ""
     if n < 0 or n > 9999:
         return str(n)
     if n == 0:
